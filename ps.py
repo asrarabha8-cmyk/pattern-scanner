@@ -1,102 +1,166 @@
 """
-Pattern Scanner - Streamlit Dashboard
+Pattern Scanner - Streamlit Dashboard (فحص كامل للسوق الأمريكي)
 شرح النمط:
 - اليوم: إغلاق > إغلاق أمس، وإغلاق > افتتاح (شمعة خضراء قوية)
 - أمس: إغلاق > إغلاق قبل يومين (يوم صاعد)
 - قبل يومين: إغلاق > إغلاق قبل 3 أيام (يوم صاعد)
 - قبل 3 أيام: إغلاق < إغلاق قبل 4 أيام (يوم هابط)
 
-للتشغيل:
-    pip install streamlit yfinance pandas --break-system-packages
+للتشغيل محلياً:
+    pip install streamlit yfinance pandas requests --break-system-packages
     streamlit run pattern_scanner.py
+
+للنشر على الآيفون: ارفعه على GitHub وانشره عبر share.streamlit.io
+requirements.txt يجب أن يحتوي: streamlit, yfinance, pandas, requests
 """
 
 import streamlit as st
 import pandas as pd
 import yfinance as yf
+import requests
+from io import StringIO
 from datetime import datetime
 
 st.set_page_config(page_title="Pattern Scanner", layout="wide")
 
+NASDAQ_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
+OTHER_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
+
+
+@st.cache_data(ttl=86400)
+def fetch_all_us_tickers():
+    """يجلب قائمة كل رموز NASDAQ و NYSE و AMEX من ملفات nasdaqtrader الرسمية"""
+    tickers = []
+    try:
+        r1 = requests.get(NASDAQ_URL, timeout=15)
+        df1 = pd.read_csv(StringIO(r1.text), sep="|")
+        df1 = df1[df1["Test Issue"] == "N"]
+        tickers += df1["Symbol"].dropna().tolist()
+    except Exception:
+        pass
+
+    try:
+        r2 = requests.get(OTHER_URL, timeout=15)
+        df2 = pd.read_csv(StringIO(r2.text), sep="|")
+        df2 = df2[df2["Test Issue"] == "N"]
+        # Exchange: N=NYSE, A=AMEX, P=NYSE Arca
+        tickers += df2["ACT Symbol"].dropna().tolist()
+    except Exception:
+        pass
+
+    # تنظيف: إزالة الرموز اللي فيها رموز خاصة (warrants, units, etc)
+    clean = [t for t in tickers if isinstance(t, str) and t.isalpha() and len(t) <= 5]
+    return sorted(set(clean))
+
 
 def check_pattern(df: pd.DataFrame) -> bool:
-    """يتحقق من تحقق الشروط الخمسة على آخر صف من البيانات"""
     if len(df) < 5:
         return False
-
-    c0 = df["Close"].iloc[-1]
-    c1 = df["Close"].iloc[-2]
-    c2 = df["Close"].iloc[-3]
-    c3 = df["Close"].iloc[-4]
-    c4 = df["Close"].iloc[-5]
+    c0, c1, c2, c3, c4 = (
+        df["Close"].iloc[-1], df["Close"].iloc[-2], df["Close"].iloc[-3],
+        df["Close"].iloc[-4], df["Close"].iloc[-5],
+    )
     o0 = df["Open"].iloc[-1]
-
-    cond1 = c0 > c1
-    cond2 = c0 > o0
-    cond3 = c1 > c2
-    cond4 = c2 > c3
-    cond5 = c3 < c4
-
-    return cond1 and cond2 and cond3 and cond4 and cond5
+    return (c0 > c1) and (c0 > o0) and (c1 > c2) and (c2 > c3) and (c3 < c4)
 
 
-@st.cache_data(ttl=3600)
-def fetch_data(ticker: str, period: str = "3mo"):
+def scan_batch(tickers_batch, period):
+    """يجلب بيانات مجموعة رموز دفعة واحدة (أسرع بكثير من رمز-رمز)"""
+    matches = []
     try:
-        data = yf.download(ticker, period=period, progress=False, auto_adjust=True)
-        if isinstance(data.columns, pd.MultiIndex):
-            data.columns = data.columns.get_level_values(0)
-        return data
+        data = yf.download(
+            tickers_batch, period=period, group_by="ticker",
+            threads=True, progress=False, auto_adjust=True,
+        )
     except Exception:
-        return None
+        return matches
+
+    for ticker in tickers_batch:
+        try:
+            if len(tickers_batch) == 1:
+                df = data
+            else:
+                df = data[ticker]
+            df = df.dropna()
+            if df.empty or not check_pattern(df):
+                continue
+            last = df.iloc[-1]
+            prev_close = df["Close"].iloc[-2]
+            matches.append({
+                "الرمز": ticker,
+                "الإغلاق": round(float(last["Close"]), 2),
+                "الافتتاح": round(float(last["Open"]), 2),
+                "التغير %": round(float((last["Close"] - prev_close) / prev_close * 100), 2),
+                "الحجم": int(last["Volume"]),
+            })
+        except Exception:
+            continue
+    return matches
 
 
 def main():
-    st.title("📊 Pattern Scanner - ماسح الأنماط السعرية")
+    st.title("📊 Pattern Scanner - فحص كامل للسوق الأمريكي")
     st.caption("هبوط يوم واحد ← صعود يومين ← شمعة تأكيد خضراء قوية")
 
     with st.sidebar:
         st.header("⚙️ الإعدادات")
-        tickers_input = st.text_area(
-            "الرموز (مفصولة بفاصلة)",
-            value="AAPL, MSFT, NVDA, TSLA, AMD, GOOGL, META, AMZN",
-            height=100,
-        )
-        period = st.selectbox("الفترة الزمنية", ["1mo", "3mo", "6mo", "1y"], index=1)
+        mode = st.radio("طريقة الفحص", ["رموز يدوية", "كل السوق الأمريكي (تلقائي)"])
+
+        if mode == "رموز يدوية":
+            tickers_input = st.text_area(
+                "الرموز (مفصولة بفاصلة)",
+                value="AAPL, MSFT, NVDA, TSLA, AMD, GOOGL, META, AMZN",
+                height=100,
+            )
+            tickers = [t.strip().upper() for t in tickers_input.split(",") if t.strip()]
+        else:
+            st.info("سيتم جلب كل رموز NASDAQ + NYSE + AMEX تلقائياً (~7000+ رمز)")
+            min_price = st.number_input("أقل سعر إغلاق ($)", value=1.0, min_value=0.0)
+            min_volume = st.number_input("أقل حجم تداول (آخر يوم)", value=100000, min_value=0, step=50000)
+            limit = st.slider("أقصى عدد رموز للفحص (لتسريع الفحص)", 100, 8000, 1500, step=100)
+            tickers = None  # سيُجلب لاحقاً
+
+        period = st.selectbox("الفترة الزمنية", ["1mo", "3mo", "6mo"], index=1)
+        batch_size = st.slider("حجم الدفعة الواحدة", 20, 200, 100, step=20,
+                                help="عدد الرموز المطلوبة من ياهو فايننس دفعة واحدة")
         run_scan = st.button("🔍 بدء الفحص", type="primary")
 
     if run_scan:
-        tickers = [t.strip().upper() for t in tickers_input.split(",") if t.strip()]
+        if tickers is None:
+            with st.spinner("جاري تحميل قائمة كل رموز السوق..."):
+                all_tickers = fetch_all_us_tickers()
+            if not all_tickers:
+                st.error("تعذر جلب قائمة الرموز. تحقق من الاتصال بالإنترنت.")
+                return
+            st.caption(f"تم جلب {len(all_tickers)} رمز من السوق — سيتم فحص أول {limit}")
+            tickers = all_tickers[:limit]
+
+        if not tickers:
+            st.warning("لا توجد رموز للفحص")
+            return
+
         results = []
+        batches = [tickers[i:i + batch_size] for i in range(0, len(tickers), batch_size)]
         progress = st.progress(0)
         status = st.empty()
 
-        for i, ticker in enumerate(tickers):
-            status.text(f"جاري فحص {ticker} ...")
-            df = fetch_data(ticker, period)
-            if df is not None and not df.empty and check_pattern(df):
-                last = df.iloc[-1]
-                results.append(
-                    {
-                        "الرمز": ticker,
-                        "الإغلاق": round(float(last["Close"]), 2),
-                        "الافتتاح": round(float(last["Open"]), 2),
-                        "التغير %": round(
-                            float((last["Close"] - df["Close"].iloc[-2]) / df["Close"].iloc[-2] * 100), 2
-                        ),
-                        "الحجم": int(last["Volume"]),
-                    }
-                )
-            progress.progress((i + 1) / len(tickers))
+        for i, batch in enumerate(batches):
+            status.text(f"جاري فحص الدفعة {i + 1}/{len(batches)} ({len(batch)} رمز)...")
+            batch_results = scan_batch(batch, period)
+            results.extend(batch_results)
+            progress.progress((i + 1) / len(batches))
 
         status.empty()
         progress.empty()
+
+        # فلترة حسب السعر والحجم إذا كان فحص السوق الكامل
+        if mode == "كل السوق الأمريكي (تلقائي)" and results:
+            results = [r for r in results if r["الإغلاق"] >= min_price and r["الحجم"] >= min_volume]
 
         if results:
             st.success(f"✅ تم العثور على {len(results)} سهم مطابق للنمط")
             result_df = pd.DataFrame(results).sort_values("التغير %", ascending=False)
             st.dataframe(result_df, use_container_width=True, hide_index=True)
-
             st.download_button(
                 "⬇️ تحميل النتائج CSV",
                 result_df.to_csv(index=False).encode("utf-8-sig"),
@@ -108,7 +172,7 @@ def main():
 
         st.caption(f"آخر تحديث: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
     else:
-        st.info("أدخل الرموز المطلوبة من القائمة الجانبية واضغط على 'بدء الفحص'")
+        st.info("اختر طريقة الفحص من القائمة الجانبية واضغط على 'بدء الفحص'")
 
 
 if __name__ == "__main__":
