@@ -86,12 +86,21 @@ def scan_batch(tickers_batch, period):
                 continue
             last = df.iloc[-1]
             prev_close = df["Close"].iloc[-2]
+
+            # الحجم النسبي = حجم اليوم ÷ متوسط حجم آخر 20 يوم (بدون اليوم الحالي)
+            vol_window = df["Volume"].iloc[-21:-1] if len(df) >= 21 else df["Volume"].iloc[:-1]
+            avg_volume_20d = float(vol_window.mean()) if len(vol_window) > 0 else float("nan")
+            today_volume = float(last["Volume"])
+            rel_volume = round(today_volume / avg_volume_20d, 2) if avg_volume_20d > 0 else float("nan")
+
             matches.append({
                 "الرمز": ticker,
                 "الإغلاق": round(float(last["Close"]), 2),
                 "الافتتاح": round(float(last["Open"]), 2),
                 "التغير %": round(float((last["Close"] - prev_close) / prev_close * 100), 2),
                 "الحجم": int(last["Volume"]),
+                "متوسط حجم 20 يوم": int(avg_volume_20d) if avg_volume_20d == avg_volume_20d else 0,
+                "الحجم النسبي": rel_volume,
             })
         except Exception:
             continue
@@ -120,7 +129,12 @@ def main():
             limit = st.slider("أقصى عدد رموز للفحص (لتسريع الفحص)", 100, 8000, 1500, step=100)
             tickers = None  # سيُجلب لاحقاً
 
-        period = st.selectbox("الفترة الزمنية", ["1mo", "3mo", "6mo"], index=1)
+        period = st.selectbox("الفترة الزمنية", ["1mo", "3mo", "6mo"], index=1,
+                               help="يفضل 3mo أو أكثر لحساب متوسط الحجم 20 يوم بدقة")
+        min_rel_volume = st.number_input(
+            "أقل حجم نسبي (اليوم ÷ متوسط 20 يوم)", value=0.0, min_value=0.0, step=0.5,
+            help="1.0 = طبيعي، أعلى من 1.5-2 يدل على اهتمام غير معتاد بالسهم",
+        )
         batch_size = st.slider("حجم الدفعة الواحدة", 20, 200, 100, step=20,
                                 help="عدد الرموز المطلوبة من ياهو فايننس دفعة واحدة")
         run_scan = st.button("🔍 بدء الفحص", type="primary")
@@ -157,9 +171,13 @@ def main():
         if mode == "كل السوق الأمريكي (تلقائي)" and results:
             results = [r for r in results if r["الإغلاق"] >= min_price and r["الحجم"] >= min_volume]
 
+        # فلترة حسب الحجم النسبي (تنطبق على كلا الوضعين)
+        if min_rel_volume > 0 and results:
+            results = [r for r in results if r["الحجم النسبي"] == r["الحجم النسبي"] and r["الحجم النسبي"] >= min_rel_volume]
+
         if results:
             st.success(f"✅ تم العثور على {len(results)} سهم مطابق للنمط")
-            result_df = pd.DataFrame(results).sort_values("التغير %", ascending=False)
+            result_df = pd.DataFrame(results).sort_values("الحجم النسبي", ascending=False)
             st.dataframe(result_df, use_container_width=True, hide_index=True)
             st.download_button(
                 "⬇️ تحميل النتائج CSV",
